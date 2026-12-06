@@ -1,0 +1,4 @@
+numpy>=1.24
+pillow>=10
+vtracer>=0.6
+resvg_py>=0.5
