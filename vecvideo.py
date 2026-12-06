@@ -19,7 +19,7 @@ from multiprocessing import Pool
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-__version__ = '0.1.1'
+__version__ = '0.1.2'
 
 # vtracer settings (positional for convert_image_to_svg_py):
 # colormode, hierarchical, mode, filter_speckle, color_precision, layer_difference, corner_threshold,
@@ -100,7 +100,7 @@ def dilate_round(m, r):
     return out
 
 
-def rimmed(a, width, soft, color, shape='square'):
+def rimmed(a, width, soft, color, shape='round'):
     """uniform outline of `width` px around the figure; the figure's edge blends into it.
     shape: 'square' grows the outline with a square brush (corners stick out), 'round' with a round one"""
     al = a[..., 3]
@@ -235,7 +235,7 @@ def encoder(path, w, h, fps):
     return p, tmp
 
 
-def stabilize(raws, vecs, write, h, w, rim=0, shape='square'):
+def stabilize(raws, vecs, write, h, w, rim=0, shape='round'):
     """re-use the previous output where the source did not change, so the trace does not shimmer.
     The re-drawn area reaches past the change by at least the outline width, or the old outline stays behind as streaks"""
     reach = rim * (1.42 if shape == 'square' else 1.0)   # a square brush reaches ~1.4x further on diagonals
@@ -333,8 +333,8 @@ def main(argv=None):
     ap.add_argument('--upscale', type=int, default=3, help='trace at this scale; higher = smoother curves, slower (default 3)')
     ap.add_argument('--rim', type=int, default=5, help='outline width in px; 0 = no outline (default 5)')
     ap.add_argument('--rim-color', type=parse_color, default=DEFAULT_RIM_COLOR, help='outline colour R,G,B (default 250,247,241)')
-    ap.add_argument('--rim-shape', choices=('square', 'round'), default='square',
-                    help='square: outline grown with a square brush (corners stick out); round: with a round brush (default square)')
+    ap.add_argument('--rim-shape', choices=('square', 'round'), default='round',
+                    help='round: outline grown with a round brush (even width); square: with a square brush, boxy corners (default round)')
     ap.add_argument('--rim-soft', type=float, default=1.2, help='softness of the figure edge into the outline (default 1.2)')
     ap.add_argument('--despeckle', action='store_true', help='remove small dark dots the tracer adds on flat areas')
     ap.add_argument('--no-stabilize', action='store_true', help='write the raw per-frame trace (may shimmer)')

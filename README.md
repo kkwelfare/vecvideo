@@ -38,7 +38,7 @@ The input needs an alpha channel (for example FFV1 `.mkv` with `bgra`, ProRes 44
 | `--upscale` | 3 | trace scale; higher is smoother and slower |
 | `--rim` | 5 | outline width in px, 0 = no outline |
 | `--rim-color` | 250,247,241 | outline colour R,G,B |
-| `--rim-shape` | square | `square`: grown with a square brush (corners and hair tips turn boxy, diagonals about 1.4× thicker); `round`: grown with a round brush (even width, rounded corners). The difference is small at 5 px and clear at 12 px and above |
+| `--rim-shape` | round | `round`: grown with a round brush (even width, rounded corners); `square`: grown with a square brush (corners and hair tips turn boxy, diagonals about 1.4× thicker). The difference grows with the width and is clear from about 12 px |
 | `--rim-soft` | 1.2 | how softly the figure's edge blends into the outline |
 | `--despeckle` | off | remove small dark dots the tracer adds on flat areas |
 | `--no-stabilize` | off | write the raw per-frame trace |
@@ -108,7 +108,7 @@ python vecvideo.py 入力.mov 出力.webm --despeckle --rim 0
 | `--upscale` | 3 | なぞる時の拡大率。大きいほどなめらかで、遅い |
 | `--rim` | 5 | ふちの太さ（px）。0 で付けない |
 | `--rim-color` | 250,247,241 | ふちの色（R,G,B） |
-| `--rim-shape` | square | `square`: 四角い筆で広げる（角や髪の先が角ばり、斜めは約1.4倍太い）。`round`: 丸い筆で広げる（太さが均一で、角が丸い）。太さ5では差は小さく、12以上ではっきり出る |
+| `--rim-shape` | round | `round`: 丸い筆で広げる（太さが均一で、角が丸い）。`square`: 四角い筆で広げる（角や髪の先が角ばり、斜めは約1.4倍太い）。差は太いほど大きく、12前後からはっきり出る |
 | `--rim-soft` | 1.2 | 絵のきわをふちになじませる強さ |
 | `--despeckle` | なし | 平らな所になぞりが付けた小さな黒い点を消す |
 | `--no-stabilize` | なし | ちらつき止めをせず、なぞったままを書き出す |
