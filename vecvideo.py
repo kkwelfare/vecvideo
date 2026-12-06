@@ -19,7 +19,7 @@ from multiprocessing import Pool
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-__version__ = '0.1.0'
+__version__ = '0.1.1'
 
 # vtracer settings (positional for convert_image_to_svg_py):
 # colormode, hierarchical, mode, filter_speckle, color_precision, layer_difference, corner_threshold,
@@ -90,11 +90,23 @@ def trace_clean(raw, tmp, up):
     return t
 
 
-def rimmed(a, width, soft, color):
-    """uniform outline of `width` px around the figure; the figure's edge blends into it"""
+def dilate_round(m, r):
+    """grow a 0/255 mask by r px with a round brush (MaxFilter grows with a square one)"""
+    h, w = m.shape; pad = np.pad(m, r); out = np.zeros_like(m)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dy * dy + dx * dx <= r * (r + 1):
+                np.maximum(out, pad[r + dy:r + dy + h, r + dx:r + dx + w], out=out)
+    return out
+
+
+def rimmed(a, width, soft, color, shape='square'):
+    """uniform outline of `width` px around the figure; the figure's edge blends into it.
+    shape: 'square' grows the outline with a square brush (corners stick out), 'round' with a round one"""
     al = a[..., 3]
     solid = (al > 128).astype(np.uint8) * 255
-    rim_a = blur(maxf(solid, width), 0.8).astype(np.float32) / 255
+    grown = dilate_round(solid, width) if shape == 'round' else maxf(solid, width)
+    rim_a = blur(grown, 0.8).astype(np.float32) / 255
     core = minf(solid, 1)
     fa = np.maximum(blur(core, soft).astype(np.float32) / 255, (minf(solid, 2) > 0).astype(np.float32)) * (al.astype(np.float32) / 255)
     rgb = a[..., :3].astype(np.float32)
@@ -141,25 +153,42 @@ def specks(raw, vec):
     return [(int(ys[m].mean()), int(xs[m].mean())) for m in comps if len(m) <= DS_MAXPX]
 
 
-def work(task):
-    """trace one unique frame (or read it from the cache); returns key, specks, despeckled px, seconds"""
-    key, inp, out, tmpd, cfg = task
-    t0 = time.time()
-    raw = np.load(inp); os.remove(inp)
+def read_meta(out):
+    """cached result of one frame: {'specks': list or None (not checked), 'fixed': int}, or None when not traced yet"""
     meta = out + '.json'
-    if os.path.exists(out) and os.path.exists(meta):
-        m = json.load(open(meta)); return key, [tuple(p) for p in m['specks']], m['fixed'], 0.0
+    if not (os.path.exists(out) and os.path.exists(meta)): return None
+    try:
+        with open(meta) as f: return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_meta(out, m):
+    tmp = out + f'.json.{os.getpid()}.tmp'
+    with open(tmp, 'w') as f: json.dump(m, f)
+    os.replace(tmp, out + '.json')
+
+
+def work(task):
+    """trace one unique frame, or only run the speck check on a cached trace; returns key, specks, despeckled px, traced?"""
+    key, inp, out, tmpd, cfg = task
+    raw = np.load(inp); os.remove(inp)
+    m = read_meta(out)
+    if m is not None:   # traced before without the check
+        res = np.asarray(Image.open(out).convert('RGBA'))
+        m['specks'] = specks(raw, res); write_meta(out, m)
+        return key, m['specks'], m['fixed'], False
     if raw[..., 3].max() == 0: res, fixed = raw, 0
     else:
         res = trace_clean(raw, f'{tmpd}/{key}', cfg['upscale'])
-        if cfg['rim'] > 0: res = rimmed(res, cfg['rim'], cfg['rim_soft'], cfg['rim_color'])
+        if cfg['rim'] > 0: res = rimmed(res, cfg['rim'], cfg['rim_soft'], cfg['rim_color'], cfg['rim_shape'])
         fixed = 0
         if cfg['despeckle']: res, fixed = despeckle(raw, res)
-    sp = specks(raw, res) if cfg['check'] else []
+    sp = specks(raw, res) if cfg['check'] else None
     tmp = out + f'.{os.getpid()}.tmp.png'
     Image.fromarray(res, 'RGBA').save(tmp, compress_level=1); os.replace(tmp, out)
-    json.dump(dict(specks=sp, fixed=fixed), open(meta + '.tmp', 'w')); os.replace(meta + '.tmp', meta)
-    return key, sp, fixed, time.time() - t0
+    write_meta(out, dict(specks=sp, fixed=fixed))
+    return key, sp, fixed, True
 
 
 # ---------------------------------------------------------------- video io
@@ -169,21 +198,34 @@ def probe(path):
     return s['width'], s['height'], s['r_frame_rate'], s.get('pix_fmt', '')
 
 
+_warned = set()
+
+
 def read_frames(path, w, h):
-    p = subprocess.Popen(['ffmpeg', '-v', 'quiet', '-i', path, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'], stdout=subprocess.PIPE)
+    """raw RGBA frames. Raises if ffmpeg fails; prints ffmpeg's warnings once (a truncated file only warns,
+    e.g. 'File ended prematurely', and ffmpeg still exits 0 with fewer frames)"""
+    p = subprocess.Popen(['ffmpeg', '-v', 'warning', '-i', path, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     n = w * h * 4
     try:
         while True:
             b = p.stdout.read(n)
             if len(b) < n: break
             yield b
+        err = p.stderr.read().decode(errors='replace').strip()
+        if p.wait() != 0 or len(b):
+            raise RuntimeError(f'ffmpeg could not read all of {path}' + (f': {err.splitlines()[-1]}' if err else ''))
+        if err and path not in _warned:
+            _warned.add(path)
+            print(f'warning: ffmpeg reported problems reading {path} (the output may be shorter than expected):\n  '
+                  + '\n  '.join(err.splitlines()[-5:]), file=sys.stderr, flush=True)
     finally:
-        p.kill(); p.wait()
+        if p.poll() is None: p.kill(); p.wait()
 
 
 def encoder(path, w, h, fps):
     ext = os.path.splitext(path)[1].lower()
-    codec = {'.mkv': ['-c:v', 'ffv1', '-pix_fmt', 'bgra'],
+    codec = {'.mkv': ['-c:v', 'ffv1', '-level', '3', '-slices', '16', '-pix_fmt', 'bgra'],   # level 3 + slices: encodes in parallel, still lossless
              '.mov': ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le'],
              '.webm': ['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-b:v', '0', '-crf', '20']}.get(ext)
     if codec is None: sys.exit(f'output must be .mkv, .mov or .webm (got {ext or "no extension"})')
@@ -193,8 +235,11 @@ def encoder(path, w, h, fps):
     return p, tmp
 
 
-def stabilize(raws, vecs, write, h, w):
-    """re-use the previous output where the source did not change, so the trace does not shimmer"""
+def stabilize(raws, vecs, write, h, w, rim=0, shape='square'):
+    """re-use the previous output where the source did not change, so the trace does not shimmer.
+    The re-drawn area reaches past the change by at least the outline width, or the old outline stays behind as streaks"""
+    reach = rim * (1.42 if shape == 'square' else 1.0)   # a square brush reaches ~1.4x further on diagonals
+    grow = max(ST_GROW, 4 * int(np.ceil((reach + 0.5) / 4)))   # the mask is grown at 1/4 scale, so in steps of 4 px
     prev_r = prev_o = ref = None
     for br, v in zip(raws, vecs):
         r = np.frombuffer(br, np.uint8).reshape(h, w, 4)
@@ -207,12 +252,12 @@ def stabilize(raws, vecs, write, h, w):
             ys, xs = np.nonzero(ch)
             o = prev_o.copy()
             if len(ys):
-                y0, y1 = max(0, ys.min() - ST_GROW - 8), min(h, ys.max() + ST_GROW + 9)
-                x0, x1 = max(0, xs.min() - ST_GROW - 8), min(w, xs.max() + ST_GROW + 9)
+                y0, y1 = max(0, ys.min() - grow - 8), min(h, ys.max() + grow + 9)
+                x0, x1 = max(0, xs.min() - grow - 8), min(w, xs.max() + grow + 9)
                 sub = Image.fromarray(ch[y0:y1, x0:x1].astype(np.uint8) * 255)
                 sw, sh = max(1, (x1 - x0) // 4), max(1, (y1 - y0) // 4)
                 sm = sub.resize((sw, sh), Image.BOX).point(lambda p: 255 if p > 40 else 0)
-                sm = sm.filter(ImageFilter.MaxFilter(2 * (ST_GROW // 4) + 1)).resize((x1 - x0, y1 - y0), Image.BILINEAR)
+                sm = sm.filter(ImageFilter.MaxFilter(2 * (grow // 4) + 1)).resize((x1 - x0, y1 - y0), Image.BILINEAR)
                 sm = sm.filter(ImageFilter.GaussianBlur(ST_FEATHER))
                 m = (np.asarray(sm).astype(np.float32) / 255)[..., None]
                 o[y0:y1, x0:x1] = prev_o[y0:y1, x0:x1] * (1 - m) + v[y0:y1, x0:x1].astype(np.float32) * m
@@ -237,7 +282,7 @@ def settings_key(cfg, libs):
     """cache folder name: changes whenever anything that changes a traced frame changes"""
     src = ''.join(inspect.getsource(f) for f in (trace, trace_clean, rimmed, despeckle, specks))
     src += repr((VT_ARGS, VT1_OPTIMIZE, DS_FLAT, DS_DEV, DS_MAXPX, DS_WIN, SPECK_DARK, SPECK_POP))
-    src += json.dumps({k: cfg[k] for k in ('upscale', 'rim', 'rim_soft', 'rim_color', 'despeckle', 'check')}, sort_keys=True)
+    src += json.dumps({k: cfg[k] for k in ('upscale', 'rim', 'rim_soft', 'rim_color', 'rim_shape', 'despeckle')}, sort_keys=True)
     src += json.dumps({k: libs[k] for k in ('vtracer', 'resvg_py')}, sort_keys=True)
     return hashlib.sha1(src.encode()).hexdigest()[:12]
 
@@ -288,6 +333,8 @@ def main(argv=None):
     ap.add_argument('--upscale', type=int, default=3, help='trace at this scale; higher = smoother curves, slower (default 3)')
     ap.add_argument('--rim', type=int, default=5, help='outline width in px; 0 = no outline (default 5)')
     ap.add_argument('--rim-color', type=parse_color, default=DEFAULT_RIM_COLOR, help='outline colour R,G,B (default 250,247,241)')
+    ap.add_argument('--rim-shape', choices=('square', 'round'), default='square',
+                    help='square: outline grown with a square brush (corners stick out); round: with a round brush (default square)')
     ap.add_argument('--rim-soft', type=float, default=1.2, help='softness of the figure edge into the outline (default 1.2)')
     ap.add_argument('--despeckle', action='store_true', help='remove small dark dots the tracer adds on flat areas')
     ap.add_argument('--no-stabilize', action='store_true', help='write the raw per-frame trace (may shimmer)')
@@ -305,53 +352,69 @@ def main(argv=None):
     T0 = time.time()
     w, h, fps, pix_fmt = probe(a.input)
     num, den = map(int, fps.split('/')); fps_f = num / den
-    cfg = dict(upscale=a.upscale, rim=a.rim, rim_soft=a.rim_soft, rim_color=list(a.rim_color), despeckle=a.despeckle,
-               check=not a.no_check)
+    cfg = dict(upscale=a.upscale, rim=a.rim, rim_soft=a.rim_soft, rim_color=list(a.rim_color), rim_shape=a.rim_shape,
+               despeckle=a.despeckle, check=not a.no_check)
     libs = lib_versions()
     skey = settings_key(cfg, libs)
     cache_root = os.path.abspath(a.cache or a.output + '.cache')
     cache_dir = os.path.join(cache_root, skey); os.makedirs(cache_dir, exist_ok=True)
-    json.dump(dict(settings=cfg, libs=libs, vtracer_args=VT_ARGS, tool=__version__),
-              open(os.path.join(cache_dir, 'settings.json'), 'w'), indent=1)
-    tmpd = tempfile.mkdtemp(prefix='vecvideo-')
+    with open(os.path.join(cache_dir, 'settings.json'), 'w') as f:
+        json.dump(dict(settings={k: v for k, v in cfg.items() if k != 'check'}, libs=libs, vtracer_args=VT_ARGS, tool=__version__), f, indent=1)
+    tmpd = tempfile.mkdtemp(prefix='vecvideo-'); tmp_out = None
+    try:
+        # 1) read: one task per unique frame that is not in the cache yet (or lacks the speck check)
+        keyof, tasks, res, fixed_of, has_alpha = [], {}, {}, {}, False
+        for b in read_frames(a.input, w, h):
+            key = hashlib.sha1(b).hexdigest(); keyof.append(key)
+            if key in tasks or key in res: continue
+            arr = np.frombuffer(b, np.uint8).reshape(h, w, 4)
+            has_alpha = has_alpha or bool((arr[..., 3] < 255).any())
+            out = os.path.join(cache_dir, key + '.png')
+            m = read_meta(out)
+            if m is not None and (not cfg['check'] or m['specks'] is not None):
+                res[key] = [tuple(p) for p in m['specks']] if m['specks'] is not None else []; fixed_of[key] = m['fixed']
+                continue
+            inp = os.path.join(tmpd, key + '.npy'); np.save(inp, arr)
+            tasks[key] = (key, inp, out, tmpd, cfg)
+        if not keyof: sys.exit(f'no frames read from {a.input}')
+        if not has_alpha and not a.allow_opaque:
+            sys.exit(f'{a.input} has no transparent pixels (pix_fmt {pix_fmt}). vecvideo traces cut-out figures: '
+                     'remove the background first, or pass --allow-opaque to trace the whole frame anyway.')
+        unique = len(tasks) + len(res)
+        T1 = time.time()
+        print(f'{len(keyof)} frames, {unique} unique, {len(res)} from cache', flush=True)
 
-    # 1) read: one task per unique frame
-    keyof, tasks, has_alpha = [], {}, False
-    for b in read_frames(a.input, w, h):
-        key = hashlib.sha1(b).hexdigest(); keyof.append(key)
-        if key in tasks: continue
-        arr = np.frombuffer(b, np.uint8).reshape(h, w, 4)
-        has_alpha = has_alpha or bool((arr[..., 3] < 255).any())
-        inp = os.path.join(tmpd, key + '.npy'); np.save(inp, arr)
-        tasks[key] = (key, inp, os.path.join(cache_dir, key + '.png'), tmpd, cfg)
-    if not keyof: sys.exit(f'no frames read from {a.input}')
-    if not has_alpha and not a.allow_opaque:
+        # 2) trace
+        traced = 0
+        if tasks:
+            with Pool(min(a.jobs, len(tasks))) as pool:
+                for i, (key, sp, fixed, did) in enumerate(pool.imap_unordered(work, list(tasks.values()), chunksize=1)):
+                    res[key] = [tuple(p) for p in sp] if sp is not None else []; fixed_of[key] = fixed; traced += did
+                    if (i + 1) % 50 == 0 or i + 1 == len(tasks): print(f'traced {i + 1}/{len(tasks)}', flush=True)
+        fixed_total = sum(fixed_of.values())
+        T2 = time.time()
+
+        # 3) write (stabilized unless --no-stabilize); a frame that repeats the previous one is not decoded again
+        enc, tmp_out = encoder(a.output, w, h, fps)
+        def vecs():
+            last = cur = None
+            for k in keyof:
+                if k != last: cur = np.asarray(Image.open(os.path.join(cache_dir, k + '.png')).convert('RGBA')); last = k
+                yield cur
+        try:
+            if a.no_stabilize:
+                for v in vecs(): enc.stdin.write(v.tobytes())
+            else:
+                stabilize(read_frames(a.input, w, h), vecs(), enc.stdin.write, h, w, cfg['rim'], cfg['rim_shape'])
+        finally:
+            enc.stdin.close()
+            rc = enc.wait()
+        if rc != 0: sys.exit('ffmpeg failed to write ' + a.output)
+        os.replace(tmp_out, a.output); tmp_out = None
+        T3 = time.time()
+    finally:
         shutil.rmtree(tmpd, ignore_errors=True)
-        sys.exit(f'{a.input} has no transparent pixels (pix_fmt {pix_fmt}). vecvideo traces cut-out figures: '
-                 'remove the background first, or pass --allow-opaque to trace the whole frame anyway.')
-    T1 = time.time()
-    print(f'{len(keyof)} frames, {len(tasks)} unique', flush=True)
-
-    # 2) trace
-    res = {}; traced = 0; fixed_total = 0
-    with Pool(a.jobs) as pool:
-        for i, (key, sp, fixed, sec) in enumerate(pool.imap_unordered(work, list(tasks.values()), chunksize=1)):
-            res[key] = sp; fixed_total += fixed; traced += sec > 0
-            if (i + 1) % 50 == 0 or i + 1 == len(tasks): print(f'traced {i + 1}/{len(tasks)}', flush=True)
-    shutil.rmtree(tmpd, ignore_errors=True)
-    T2 = time.time()
-
-    # 3) write (stabilized unless --no-stabilize)
-    enc, tmp_out = encoder(a.output, w, h, fps)
-    vecs = (np.asarray(Image.open(os.path.join(cache_dir, k + '.png')).convert('RGBA')) for k in keyof)
-    if a.no_stabilize:
-        for v in vecs: enc.stdin.write(v.tobytes())
-    else:
-        stabilize(read_frames(a.input, w, h), vecs, enc.stdin.write, h, w)
-    enc.stdin.close()
-    if enc.wait() != 0: sys.exit('ffmpeg failed to write ' + a.output)
-    os.replace(tmp_out, a.output)
-    T3 = time.time()
+        if tmp_out and os.path.exists(tmp_out): os.remove(tmp_out)
 
     # 4) check
     check = None
@@ -372,16 +435,17 @@ def main(argv=None):
     T4 = time.time()
 
     me = os.path.abspath(__file__)
-    record = dict(tool=dict(name='vecvideo', version=__version__, sha1=hashlib.sha1(open(me, 'rb').read()).hexdigest()[:12]),
+    with open(me, 'rb') as f: me_sha = hashlib.sha1(f.read()).hexdigest()[:12]
+    record = dict(tool=dict(name='vecvideo', version=__version__, sha1=me_sha),
                   input=os.path.abspath(a.input), output=os.path.abspath(a.output), size=[w, h], fps=fps,
                   settings=dict(cfg, stabilize=not a.no_stabilize, vtracer_args=list(VT_ARGS)), libs=libs,
-                  cache=dict(dir=cache_dir, key=skey), frames=len(keyof), unique=len(tasks), traced_now=traced,
-                  from_cache=len(tasks) - traced, despeckled_px=fixed_total,
+                  cache=dict(dir=cache_dir, key=skey), frames=len(keyof), unique=unique, traced_now=traced,
+                  from_cache=unique - traced, despeckled_px=fixed_total,
                   seconds=dict(read=round(T1 - T0, 1), trace=round(T2 - T1, 1), write=round(T3 - T2, 1),
                                check=round(T4 - T3, 1), total=round(T4 - T0, 1)),
                   check=check)
-    json.dump(record, open(a.output + '.json', 'w'), indent=1, ensure_ascii=False)
-    print(f'wrote {a.output}  ({len(keyof)} frames, traced {traced}, from cache {len(tasks) - traced}, {T4 - T0:.0f} s)', flush=True)
+    with open(a.output + '.json', 'w') as f: json.dump(record, f, indent=1, ensure_ascii=False)
+    print(f'wrote {a.output}  ({len(keyof)} frames, traced {traced}, from cache {unique - traced}, {T4 - T0:.0f} s)', flush=True)
     if check is not None:
         print(f"speck check: {check['frames_with_speck']} frames with specks, max {check['max_speck']}"
               + (f" -> see {a.output}.check.png (try --despeckle)" if check['frames_with_speck'] else ''), flush=True)

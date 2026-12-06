@@ -38,6 +38,7 @@ The input needs an alpha channel (for example FFV1 `.mkv` with `bgra`, ProRes 44
 | `--upscale` | 3 | trace scale; higher is smoother and slower |
 | `--rim` | 5 | outline width in px, 0 = no outline |
 | `--rim-color` | 250,247,241 | outline colour R,G,B |
+| `--rim-shape` | square | `square`: grown with a square brush (corners and hair tips turn boxy, diagonals about 1.4× thicker); `round`: grown with a round brush (even width, rounded corners). The difference is small at 5 px and clear at 12 px and above |
 | `--rim-soft` | 1.2 | how softly the figure's edge blends into the outline |
 | `--despeckle` | off | remove small dark dots the tracer adds on flat areas |
 | `--no-stabilize` | off | write the raw per-frame trace |
@@ -52,7 +53,13 @@ The input needs an alpha channel (for example FFV1 `.mkv` with `bgra`, ProRes 44
 - `OUTPUT.check.csv` — per frame: number and position of specks.
 - `OUTPUT.check.png` — the frames with the most specks, source and trace side by side, specks boxed in red.
 
-The speck check finds one fault type: dark dots on areas that are flat in the source. It does not judge flicker or problems already present in the source.
+The speck check finds one fault type: dark dots on areas that are flat in the source. It does not judge flicker or problems already present in the source. Turning the check on or off does not re-trace cached frames.
+
+## Limitations
+
+- Audio is not carried over (frames go through a raw video pipe). Add it back with ffmpeg if needed.
+- Constant frame rate only: the output uses the input's `r_frame_rate`, so variable-frame-rate input is not kept in sync.
+- A truncated input is read up to where it breaks. ffmpeg treats this as a warning, so vecvideo prints the warning and carries on with fewer frames.
 
 ## Speed
 
@@ -101,6 +108,7 @@ python vecvideo.py 入力.mov 出力.webm --despeckle --rim 0
 | `--upscale` | 3 | なぞる時の拡大率。大きいほどなめらかで、遅い |
 | `--rim` | 5 | ふちの太さ（px）。0 で付けない |
 | `--rim-color` | 250,247,241 | ふちの色（R,G,B） |
+| `--rim-shape` | square | `square`: 四角い筆で広げる（角や髪の先が角ばり、斜めは約1.4倍太い）。`round`: 丸い筆で広げる（太さが均一で、角が丸い）。太さ5では差は小さく、12以上ではっきり出る |
 | `--rim-soft` | 1.2 | 絵のきわをふちになじませる強さ |
 | `--despeckle` | なし | 平らな所になぞりが付けた小さな黒い点を消す |
 | `--no-stabilize` | なし | ちらつき止めをせず、なぞったままを書き出す |
@@ -119,7 +127,13 @@ python vecvideo.py 入力.mov 出力.webm --despeckle --rim 0
 
 780×1440 の絵で、違う絵のコマ1枚あたり CPU 時間で約12秒かかります（4並列で、24種類のコマに約70秒）。同じ絵が続くコマ（止まっている所、繰り返し）は時間がかかりません。
 
-点の確認で拾えるのは、元の絵が平らな所になぞりが付けた黒い点だけです。ちらつきや、元の絵の時点である問題は拾えません。
+点の確認で拾えるのは、元の絵が平らな所になぞりが付けた黒い点だけです。ちらつきや、元の絵の時点である問題は拾えません。確認をする・しないを切り替えても、なぞり済みのコマはなぞり直しません。
+
+### できないこと
+
+- 音声は引き継ぎません（コマを生のまま受け渡すため）。必要なら ffmpeg で付け直してください。
+- コマの速さは一定の動画だけに対応します。入力の `r_frame_rate` で書き出すので、速さが変わる動画（VFR）は音や他の素材とずれます。
+- 途中で切れたファイルは、切れた所まで読みます。ffmpeg は警告として扱うので、vecvideo も警告を表示して、少ないコマ数のまま続けます。
 
 ### ライセンス
 
